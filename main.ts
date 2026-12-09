@@ -20,6 +20,7 @@ const H1_PATTERN = /^#(?!#)\s+(.+?)\s*#*\s*$/;
 const INLINE_TAG_PATTERN = /(^|\s)#([A-Za-z0-9_/-]+)/g;
 const MAX_ENCODED_FILE_BASENAME_LENGTH = 180;
 const FOLDER_NOTE_BASENAME = "index";
+const MAX_AUTO_SYNC_DELAY_SECONDS = Math.floor(2_147_483_647 / 1000);
 
 type TitleSource = "heading" | "frontmatter" | "filename";
 type RenameStrategy = "slug" | "sanitize";
@@ -35,7 +36,7 @@ interface RenameRule {
 
 interface FileTitleSyncSettings {
   enabled: boolean;
-  autoSyncOnLeave: boolean;
+  autoSyncDelaySeconds: number;
   titleSource: TitleSource;
   excludedTags: string[];
   excludedFolders: string[];
@@ -53,7 +54,7 @@ const DEFAULT_RENAME_RULE: RenameRule = {
 
 const DEFAULT_SETTINGS: FileTitleSyncSettings = {
   enabled: true,
-  autoSyncOnLeave: true,
+  autoSyncDelaySeconds: 10,
   titleSource: "heading",
   excludedTags: [],
   excludedFolders: [],
@@ -88,12 +89,14 @@ interface SyncFileOptions {
 interface StoredFileTitleSyncSettings
   extends Omit<FileTitleSyncSettings, "renameRules"> {
   renameRules?: Partial<RenameRule>[];
+  autoSyncOnLeave?: boolean;
+  autoSyncWhileEditing?: boolean;
 }
 
 export default class FileTitleSyncPlugin extends Plugin {
-  private readonly syncingPaths = new Set<string>();
-  private previousFile: TFile | null = null;
-  private previousView: MarkdownView | null = null;
+  private readonly syncingFiles = new Set<TFile>();
+  private readonly lastEditedTitles = new WeakMap<TFile, string>();
+  private readonly pendingSyncs = new Map<TFile, number>();
   private syncQueue: Promise<void> = Promise.resolve();
   settings: FileTitleSyncSettings = DEFAULT_SETTINGS;
 
@@ -115,35 +118,90 @@ export default class FileTitleSyncPlugin extends Plugin {
       },
     });
 
-    this.previousFile = this.app.workspace.getActiveFile();
-    this.previousView = this.app.workspace.getActiveViewOfType(MarkdownView);
+    this.rememberOpenTitle(this.app.workspace.getActiveFile());
     this.registerEvent(
-      this.app.workspace.on("file-open", (file) => {
-        const previousFile = this.previousFile;
-        const previousView = this.previousView;
-        this.previousFile = file;
-        this.previousView = this.app.workspace.getActiveViewOfType(MarkdownView);
-        if (previousFile === file || !this.isMarkdownFile(previousFile)) return;
-        this.syncQueue = this.syncQueue.then(async () => {
-          if (previousView?.file === previousFile) await previousView.save();
-          await this.handleNoteLeft(previousFile);
-        }).catch((error) => {
-          console.error("File Title Sync: automatic sync failed", error);
-          new Notice("File Title Sync could not sync the previous note. Try Sync current file title.");
-        });
+      this.app.workspace.on("file-open", (file) => this.rememberOpenTitle(file)),
+    );
+    this.registerEvent(
+      this.app.workspace.on("editor-change", (editor, info) => {
+        const file = info.file;
+        if (!this.isMarkdownFile(file)) return;
+
+        const title = getTitleSignature(editor.getValue());
+        const previousTitle = this.lastEditedTitles.get(file);
+        if (previousTitle === title) return;
+        this.lastEditedTitles.set(file, title);
+
+        if (!this.settings.enabled || this.settings.autoSyncDelaySeconds === 0) return;
+        if (this.syncingFiles.has(file) || this.isGloballyExcludedFile(file)) return;
+        if (previousTitle !== undefined) {
+          this.scheduleSync(file);
+          return;
+        }
+
+        // A split editor can emit its first change without a file-open event.
+        void this.app.vault.cachedRead(file).then((content) => {
+          if (
+            this.lastEditedTitles.get(file) === title &&
+            getTitleSignature(content) !== title
+          ) this.scheduleSync(file);
+        }).catch((error) => this.reportAutoSyncError(error));
       }),
     );
+  }
+
+  onunload(): void {
+    this.cancelPendingSyncs();
+  }
+
+  private rememberOpenTitle(file: TFile | null): void {
+    if (!this.isMarkdownFile(file)) return;
+    const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+    if (view?.file === file) {
+      this.lastEditedTitles.set(file, getTitleSignature(view.editor.getValue()));
+    }
+  }
+
+  private scheduleSync(file: TFile): void {
+    if (!this.settings.enabled || this.settings.autoSyncDelaySeconds === 0) return;
+    window.clearTimeout(this.pendingSyncs.get(file));
+    const timer = window.setTimeout(() => {
+      this.syncQueue = this.syncQueue.then(async () => {
+        if (this.pendingSyncs.get(file) !== timer) return;
+        if (this.app.vault.getAbstractFileByPath(file.path) !== file) return;
+        const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+        if (view?.file === file) await view.save();
+        if (this.pendingSyncs.get(file) !== timer) return;
+        await this.syncFile(file, { requireActiveFile: false });
+      }).catch((error) => this.reportAutoSyncError(error)).finally(() => {
+        if (this.pendingSyncs.get(file) === timer) this.pendingSyncs.delete(file);
+      });
+    }, this.settings.autoSyncDelaySeconds * 1000);
+    this.pendingSyncs.set(file, timer);
+  }
+
+  private cancelPendingSyncs(): void {
+    for (const timer of this.pendingSyncs.values()) window.clearTimeout(timer);
+    this.pendingSyncs.clear();
+  }
+
+  private reportAutoSyncError(error: unknown): void {
+    console.error("File Title Sync: automatic sync failed", error);
+    new Notice("File Title Sync could not sync a note. Try Sync current file title.");
   }
 
   async loadSettings(): Promise<void> {
     const storedSettings =
       (await this.loadData()) as Partial<StoredFileTitleSyncSettings> | null;
 
-    const { autoSyncWhileEditing: _legacy, ...currentSettings } =
-      (storedSettings ?? {}) as Partial<StoredFileTitleSyncSettings> & { autoSyncWhileEditing?: boolean };
+    const { autoSyncWhileEditing: _legacy, autoSyncOnLeave, ...currentSettings } =
+      storedSettings ?? {};
     this.settings = {
       ...DEFAULT_SETTINGS,
       ...currentSettings,
+      autoSyncDelaySeconds: isValidAutoSyncDelay(currentSettings.autoSyncDelaySeconds)
+        ? currentSettings.autoSyncDelaySeconds
+        : autoSyncOnLeave === false ? 0 : DEFAULT_SETTINGS.autoSyncDelaySeconds,
       excludedTags: cleanList(
         storedSettings?.excludedTags ?? DEFAULT_SETTINGS.excludedTags,
       ).map(normalizeTag),
@@ -157,6 +215,7 @@ export default class FileTitleSyncPlugin extends Plugin {
   }
 
   async saveSettings(): Promise<void> {
+    this.cancelPendingSyncs();
     await this.saveData(this.settings);
   }
 
@@ -195,16 +254,6 @@ export default class FileTitleSyncPlugin extends Plugin {
       activeFile !== null &&
       normalizePath(activeFile.path) === normalizePath(file.path)
     );
-  }
-
-  private async handleNoteLeft(file: TFile): Promise<void> {
-    if (
-      !this.settings.enabled ||
-      !this.settings.autoSyncOnLeave ||
-      this.isActiveFile(file) ||
-      this.app.vault.getAbstractFileByPath(file.path) !== file
-    ) return;
-    await this.syncFile(file, { requireActiveFile: false });
   }
 
   private async resyncAllFiles(): Promise<void> {
@@ -257,18 +306,16 @@ export default class FileTitleSyncPlugin extends Plugin {
     file: TFile,
     options: SyncFileOptions = { requireActiveFile: true },
   ): Promise<boolean> {
-    const originalPath = file.path;
-
     if (
       !this.settings.enabled ||
       this.isGloballyExcludedFile(file) ||
       (options.requireActiveFile && !this.isActiveFile(file)) ||
-      this.syncingPaths.has(originalPath)
+      this.syncingFiles.has(file)
     ) {
       return false;
     }
 
-    this.syncingPaths.add(originalPath);
+    this.syncingFiles.add(file);
 
     try {
       const content = await this.app.vault.cachedRead(file);
@@ -286,7 +333,7 @@ export default class FileTitleSyncPlugin extends Plugin {
       const frontmatterTitle = readFrontmatterTitle(lines);
 
       if (nextContent !== content) {
-        await this.app.vault.process(file, () => nextContent);
+        await this.app.vault.process(file, (current) => this.withSyncedHeading(current, title));
       }
 
       if (frontmatterTitle !== title) {
@@ -299,7 +346,7 @@ export default class FileTitleSyncPlugin extends Plugin {
       await this.renameFileIfNeeded(file, renameTitle, options);
       return true;
     } finally {
-      this.syncingPaths.delete(originalPath);
+      this.syncingFiles.delete(file);
     }
   }
 
@@ -464,6 +511,22 @@ export default class FileTitleSyncPlugin extends Plugin {
   }
 }
 
+function isValidAutoSyncDelay(value: unknown): value is number {
+  return typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= 0 &&
+    value <= MAX_AUTO_SYNC_DELAY_SECONDS;
+}
+
+function getTitleSignature(content: string): string {
+  const lines = splitLines(content);
+  return JSON.stringify([
+    findFirstH1(lines)?.title,
+    readFrontmatterTitle(lines),
+    readFrontmatterFilename(lines),
+  ]);
+}
+
 class FileTitleSyncSettingTab extends PluginSettingTab {
   constructor(
     app: App,
@@ -491,15 +554,21 @@ class FileTitleSyncSettingTab extends PluginSettingTab {
       });
 
     new Setting(containerEl)
-      .setName("Sync automatically when leaving a note")
+      .setName("Automatic sync delay (seconds)")
       .setDesc(
-        "Sync the previous note when switching notes or closing its tab. Files and folder notes use the same rules. When disabled, use the command palette.",
+        "Wait this long after the last edit to a title or filename property. Set to 0 to disable automatic sync. Manual commands still work.",
       )
-      .addToggle((toggle) => {
-        toggle
-          .setValue(this.plugin.settings.autoSyncOnLeave)
+      .addText((text) => {
+        text.inputEl.type = "number";
+        text.inputEl.min = "0";
+        text.inputEl.max = String(MAX_AUTO_SYNC_DELAY_SECONDS);
+        text.inputEl.step = "1";
+        text
+          .setValue(String(this.plugin.settings.autoSyncDelaySeconds))
           .onChange(async (value) => {
-            this.plugin.settings.autoSyncOnLeave = value;
+            const seconds = Number(value);
+            if (value === "" || !isValidAutoSyncDelay(seconds)) return;
+            this.plugin.settings.autoSyncDelaySeconds = seconds;
             await this.plugin.saveSettings();
           });
       });

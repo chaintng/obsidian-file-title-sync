@@ -143,41 +143,67 @@ describe("folder notes", () => {
 });
 
 
-describe("sync when leaving a note", () => {
-  it("registers only a file-open hook and syncs the note left, not the new note", async () => {
+describe("automatic title sync", () => {
+  it("debounces title edits per note and never triggers when the delay is zero", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    Object.defineProperty(globalThis, "window", { configurable: true, value: globalThis });
+    t.after(() => {
+      if (originalWindow) {
+        Object.defineProperty(globalThis, "window", originalWindow);
+      } else {
+        Reflect.deleteProperty(globalThis, "window");
+      }
+    });
     const { default: FileTitleSyncPlugin } = await import("../main");
     const { TFile } = await import("obsidian");
-    const previous = Object.assign(new TFile(), { extension: "md", path: "old/index.md" });
-    const next = Object.assign(new TFile(), { extension: "md", path: "next.md" });
-    let active = previous;
-    let callback: (file: unknown) => void = () => {};
+    const file = Object.assign(new TFile(), { extension: "md", path: "draft.md" });
+    let content = "# Draft";
+    const editor = { getValue: () => content };
+    const handlers = new Map<string, (...args: any[]) => void>();
     const synced: unknown[] = [];
     const plugin = new FileTitleSyncPlugin() as any;
     plugin.app = {
       workspace: {
-        getActiveFile: () => active,
-        getActiveViewOfType: () => null,
-        on: (event: string, handler: typeof callback) => {
-          assert.equal(event, "file-open");
-          callback = handler;
+        getActiveFile: () => file,
+        getActiveViewOfType: () => ({ file, editor, save: async () => {} }),
+        on: (event: string, handler: (...args: any[]) => void) => {
+          handlers.set(event, handler);
         },
       },
-      vault: { getAbstractFileByPath: () => previous },
+      vault: { getAbstractFileByPath: () => file },
     };
-    plugin.syncFile = async (file: unknown) => { synced.push(file); };
+    plugin.syncFile = async (current: unknown) => { synced.push(current); };
+    plugin.saveData = async () => {};
     await plugin.onload();
-    callback(previous);
-    await plugin.syncQueue;
+    t.after(() => plugin.onunload());
+
+    const edit = (value: string) => {
+      content = value;
+      handlers.get("editor-change")!(editor, { file });
+    };
+    const tick = async (milliseconds: number) => {
+      t.mock.timers.tick(milliseconds);
+      await plugin.syncQueue;
+    };
+
+    edit("# Draft\n\nBody only");
+    await tick(10_000);
     assert.deepEqual(synced, []);
-    active = next;
-    callback(next);
-    await plugin.syncQueue;
-    assert.deepEqual(synced, [previous]);
-    // Closing the last tab syncs the note just left, too.
-    plugin.app.vault.getAbstractFileByPath = () => next;
-    active = null as any;
-    callback(null);
-    await plugin.syncQueue;
-    assert.deepEqual(synced, [previous, next]);
+
+    edit("# New title");
+    await tick(9_000);
+    edit("# Final title");
+    await tick(9_999);
+    assert.deepEqual(synced, []);
+    await tick(1);
+    assert.deepEqual(synced, [file]);
+
+    edit("# Cancel a queued sync");
+    plugin.settings.autoSyncDelaySeconds = 0;
+    await plugin.saveSettings();
+    edit("# Disabled");
+    await tick(10_000);
+    assert.deepEqual(synced, [file]);
   });
 });
